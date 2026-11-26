@@ -1,0 +1,98 @@
+name: Build EiiB Plugins
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+env:
+  VERSION: 1.0.0
+
+jobs:
+  mac:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar (universal arm64 + x86_64)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Compilar
+        run: cmake --build build --config Release -j 4
+
+      - name: Firmar (ad-hoc) y armar el .pkg
+        run: |
+          set -e
+          ROOT=pkgroot/Library/Audio/Plug-Ins
+          mkdir -p "$ROOT/VST3" "$ROOT/Components"
+          for P in Bombo Mutante Vaiven; do
+            cp -R "build/plugins/$P/${P}_artefacts/Release/VST3/$P.vst3" "$ROOT/VST3/"
+            cp -R "build/plugins/$P/${P}_artefacts/Release/AU/$P.component" "$ROOT/Components/"
+            codesign --force --deep --sign - "$ROOT/VST3/$P.vst3"
+            codesign --force --deep --sign - "$ROOT/Components/$P.component"
+          done
+
+          # que el instalador no "reubique" los plugins si ya existe una copia en otro lado
+          pkgbuild --analyze --root pkgroot components.plist
+          i=0
+          while /usr/libexec/PlistBuddy -c "Print :$i" components.plist >/dev/null 2>&1; do
+            /usr/libexec/PlistBuddy -c "Set :$i:BundleIsRelocatable false" components.plist
+            i=$((i+1))
+          done
+
+          pkgbuild --root pkgroot \
+                   --component-plist components.plist \
+                   --identifier com.eiibmusic.plugins \
+                   --version "$VERSION" \
+                   --install-location / \
+                   EiiB-Plugins-Mac.pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EiiB-Plugins-Mac
+          path: EiiB-Plugins-Mac.pkg
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Compilar
+        run: cmake --build build --config Release -j 4
+
+      - name: Instalar Inno Setup si hace falta
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Armar el instalador .exe
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" installer\windows.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EiiB-Plugins-Windows
+          path: installer\Output\EiiB-Plugins-Windows.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ mac, windows ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/EiiB-Plugins-Mac/EiiB-Plugins-Mac.pkg
+            dist/EiiB-Plugins-Windows/EiiB-Plugins-Windows.exe
