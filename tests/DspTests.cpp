@@ -178,6 +178,34 @@ static void testBombo (double sr)
     bombo::Engine e2; e2.prepare (sr); e2.setParameters (1.0f, 0, 2);
     e2.process (tone, 0.0, 120.0);
     writeWav (tone, sr, "bombo_tono.wav");
+
+    // Sidechain: un "kick" en 0.3 s y otro en 1.2 s, sin tempo de por medio
+    {
+        juce::AudioBuffer<float> bass (2, len), sc (2, len);
+        sc.clear();
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < len; ++i) bass.setSample (ch, i, 1.0f);
+        for (double t : { 0.3, 1.2 })
+        {
+            const int s0 = (int) (t * sr);
+            for (int i = 0; i < (int) (0.08 * sr); ++i)
+            {
+                const float v = 0.9f * std::exp (-i / (0.02f * (float) sr)) * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 60.0 * i / sr);
+                sc.setSample (0, s0 + i, v); sc.setSample (1, s0 + i, v);
+            }
+        }
+        bombo::Engine e3; e3.prepare (sr); e3.setParameters (1.0f, 0, 2, bombo::Engine::sidechainMode, -24.0f);
+        e3.process (bass, 0.0, 120.0, sc.getReadPointer (0), sc.getReadPointer (1));
+
+        const float before = bass.getSample (0, (int) (0.25 * sr));
+        const float hit1   = bass.getSample (0, (int) (0.31 * sr));
+        const float after1 = bass.getSample (0, (int) (0.9 * sr));
+        const float hit2   = bass.getSample (0, (int) (1.21 * sr));
+        check (before > 0.99f, "sidechain: sin golpe no baja (" + juce::String (before, 3) + ")");
+        check (hit1 < 0.1f && hit2 < 0.1f, "sidechain: baja con cada kick (" + juce::String (hit1, 3) + ", " + juce::String (hit2, 3) + ")");
+        check (after1 > 0.99f, "sidechain: vuelve despues del golpe (" + juce::String (after1, 3) + ")");
+        check (e3.consumeTrigger(), "sidechain: marca el golpe para la lucecita");
+    }
 }
 
 static void testVaiven (double sr)

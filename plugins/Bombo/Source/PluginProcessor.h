@@ -35,7 +35,7 @@ public:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
     juce::AudioProcessorValueTreeState state;
-    std::atomic<float> displayPhase { 0.0f };
+    std::atomic<int> triggerCount { 0 };   // sube con cada golpe del sidechain (para la lucecita)
 
 private:
     bombo::Engine engine;
@@ -44,6 +44,8 @@ private:
     std::atomic<float>* depthParam = nullptr;
     std::atomic<float>* shapeParam = nullptr;
     std::atomic<float>* rateParam  = nullptr;
+    std::atomic<float>* modeParam  = nullptr;
+    std::atomic<float>* threshParam = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BomboProcessor)
 };

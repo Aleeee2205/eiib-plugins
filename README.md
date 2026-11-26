@@ -13,7 +13,17 @@ Tres plugins de efecto hechos con JUCE 8.0.6. Salen en AU + VST3 para Mac (unive
 **Bombo**
 - **Mix**: cuánto baja el volumen (100% lo baja completo en el golpe)
 - **Curva**: Clasico, Corto, Largo, Pegao, Suave
-- **Ritmo**: 1/16, 1/8, 1/4, 1/2, 1 compas
+- **Modo**:
+  - **Tempo**: se agacha solo, sincronizado al BPM
+  - **Sidechain**: se agacha cada vez que suena lo que le mandes por sidechain (por ejemplo el kick). La luz **GOLPE** parpadea con cada golpe que detecta
+- **Ritmo / Largo**: en Tempo es cada cuánto se agacha (1/16 … 1 compas). En Sidechain es cuánto dura la bajada después de cada golpe
+- **Umbral** (solo en Sidechain): qué tan fuerte tiene que sonar el kick para disparar. Si no parpadea, bájalo; si dispara con cosas que no son el kick, súbelo
+
+### Sidechain en FL Studio (kick → bass)
+1. Pon **Bombo** en el canal del mixer del **bass** y ponle **Modo: Sidechain**
+2. Selecciona el canal del **kick** en el mixer, clic derecho en la flechita de abajo del canal del bass → **Sidechain to this track**
+3. En Bombo abre el menú del plugin (el engranaje ⚙ arriba) → **Processing** → en **Sidechain** escoge el canal del kick
+4. Dale play: la luz GOLPE parpadea con cada kick y el bass se agacha
 
 **Mutante**
 - **Tono**: de -12 a +12 semitonos (va por semitonos enteros). Con doble clic vuelve a 0

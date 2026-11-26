@@ -66,16 +66,7 @@ void VaivenEditor::paint (juce::Graphics& g)
     g.setColour (theme.accent);
     g.strokePath (wave, juce::PathStrokeType (4.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-    // bolita que sigue el LFO
-    float ph = processor.displayPhase.load() - off;
-    if (ph < 0.0f) ph += 1.0f;
     const float pan = processor.displayPan.load();
-    auto ball = juce::Rectangle<float> (20.0f, 20.0f)
-                    .withCentre ({ plot.getX() + ph * plot.getWidth(), plot.getCentreY() - pan * halfH });
-    g.setColour (theme.accent2);
-    g.fillEllipse (ball);
-    g.setColour (eiib::colours::ink);
-    g.drawEllipse (ball, 3.0f);
 
     // medidor L-R en una pastilla
     eiib::cartoonBox (g, meter, eiib::colours::white, meter.getHeight() * 0.5f, 0.0f);

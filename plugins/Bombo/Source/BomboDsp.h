@@ -37,37 +37,81 @@ inline float envelope (int shape, float p)
     return 1.0f - a / (a + b);
 }
 
+inline const juce::StringArray modeNames { "Tempo", "Sidechain" };
+
 class Engine
 {
 public:
+    enum Mode { tempoMode = 0, sidechainMode = 1 };
+
     void prepare (double sampleRate)
     {
         sr = sampleRate;
-        smoothCoef = (float) std::exp (-1.0 / (0.0008 * sr)); // ~0.8 ms, evita clics al reiniciar el ciclo
+        smoothCoef  = (float) std::exp (-1.0 / (0.0008 * sr)); // ~0.8 ms, evita clics al reiniciar el ciclo
+        releaseCoef = (float) std::exp (-1.0 / (0.030 * sr));  // detector del sidechain: suelta en ~30 ms
         smoothed = 1.0f;
+        scEnv = 0.0f;
+        scPhase = 1.0;     // arranca sin agacharse hasta que llegue el primer golpe
+        armed = true;
+        holdoff = 0;
     }
 
-    // depth 0..1, shape índice, rate índice
-    void setParameters (float newDepth, int newShape, int newRate)
+    // depth 0..1, shape índice, rate índice, modo, umbral del sidechain en dB
+    void setParameters (float newDepth, int newShape, int newRate, int newMode = tempoMode, float thresholdDb = -24.0f)
     {
         depth = newDepth;
         shape = newShape;
         beats = rateBeats[juce::jlimit (0, 4, newRate)];
+        mode  = newMode;
+        threshold = juce::Decibels::decibelsToGain (thresholdDb);
     }
 
     // Procesa el bloque. ppqStart = posición en negras al inicio del bloque.
-    // Devuelve la posición en negras al final del bloque.
-    double process (juce::AudioBuffer<float>& buffer, double ppqStart, double bpm)
+    // scL / scR = entrada de sidechain (pueden ser nullptr). Devuelve la posición en negras al final del bloque.
+    double process (juce::AudioBuffer<float>& buffer, double ppqStart, double bpm,
+                    const float* scL = nullptr, const float* scR = nullptr)
     {
         const int numSamples  = buffer.getNumSamples();
         const int numChannels = buffer.getNumChannels();
         const double ppqPerSample = bpm / (60.0 * sr);
+        // en modo sidechain el "Ritmo" define cuánto dura la bajada después de cada golpe
+        const double phasePerSample = 1.0 / juce::jmax (1.0, beats * 60.0 / bpm * sr);
+        const int holdoffSamples = (int) (0.03 * sr);
 
         double ppq = ppqStart;
         for (int i = 0; i < numSamples; ++i)
         {
-            double phase = std::fmod (ppq / beats, 1.0);
-            if (phase < 0.0) phase += 1.0;
+            double phase;
+
+            if (mode == sidechainMode)
+            {
+                float x = 0.0f;
+                if (scL != nullptr) x = std::abs (scL[i]);
+                if (scR != nullptr) x = juce::jmax (x, std::abs (scR[i]));
+
+                scEnv = x > scEnv ? x : x + releaseCoef * (scEnv - x);
+                if (holdoff > 0) --holdoff;
+
+                if (armed && scEnv > threshold)
+                {
+                    scPhase = 0.0;          // golpe detectado: arranca la curva
+                    armed = false;
+                    holdoff = holdoffSamples;
+                    triggered = true;
+                }
+                else if (! armed && holdoff == 0 && scEnv < threshold * 0.5f)
+                {
+                    armed = true;           // el golpe ya bajó: listo para el próximo
+                }
+
+                phase = juce::jmin (1.0, scPhase);
+                scPhase += phasePerSample;
+            }
+            else
+            {
+                phase = std::fmod (ppq / beats, 1.0);
+                if (phase < 0.0) phase += 1.0;
+            }
 
             const float target = 1.0f - depth * envelope (shape, (float) phase);
             smoothed = target + smoothCoef * (smoothed - target);
@@ -76,20 +120,26 @@ public:
                 buffer.getWritePointer (ch)[i] *= smoothed;
 
             ppq += ppqPerSample;
-            lastPhase = (float) phase;
         }
         return ppq;
     }
 
-    float getPhase() const noexcept { return lastPhase; }
+    // true si hubo un golpe de sidechain desde la última vez que se preguntó
+    bool consumeTrigger() noexcept { const bool t = triggered; triggered = false; return t; }
 
 private:
     double sr = 44100.0;
     float depth = 1.0f;
     int shape = 0;
     double beats = 1.0;
-    float smoothCoef = 0.0f;
+    int mode = tempoMode;
+    float threshold = 0.063f;
+    float smoothCoef = 0.0f, releaseCoef = 0.0f;
     float smoothed = 1.0f;
-    float lastPhase = 0.0f;
+
+    float scEnv = 0.0f;
+    double scPhase = 1.0;
+    bool armed = true, triggered = false;
+    int holdoff = 0;
 };
 } // namespace bombo
