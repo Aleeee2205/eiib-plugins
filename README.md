@@ -31,7 +31,8 @@ Tres plugins de efecto hechos con JUCE 8.0.6. Salen en AU + VST3 para Mac (unive
 - **Robot**: voz monótona robótica
 - **Drive**: saturación suave
 - **Mix** y **Salida**
-- Latencia: 2048 muestras (~43 ms a 48 kHz). El plugin se la reporta al DAW, así que el DAW la compensa solo
+- Hecho para voz: trabaja ciclo por ciclo (PSOLA) para que suene natural, sin el sonido metálico de un vocoder. Las s, f y respiraciones no cambian de tono
+- Latencia: ~47 ms (2244 muestras a 48 kHz). El plugin se la reporta al DAW, así que el DAW la compensa solo
 
 **Vaivén**
 - **Ritmo**: de 1/32 hasta 4 compases, con tresillos (T) y con puntillo (D)

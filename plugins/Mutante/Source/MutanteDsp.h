@@ -4,291 +4,278 @@
 #include <juce_dsp/juce_dsp.h>
 #include <vector>
 #include <cmath>
+#include <cstdint>
 
-// Mutante: cambio de tono y de formante por separado (phase vocoder + envolvente espectral).
+// Mutante: cambio de tono y de formante por separado, pensado para voz.
+//
+// Motor PSOLA en el dominio del tiempo (como los pitch shifters de voz tipo AlterBoy):
+//  1. Detecta el período de la voz (YIN) y pone marcas, una por cada ciclo.
+//  2. Corta "granos" de dos ciclos alrededor de cada marca.
+//  3. Los vuelve a pegar más juntos (sube el tono) o más separados (baja el tono).
+//     Como cada grano conserva su forma de onda, el timbre y el formante no se mueven.
+//  4. El formante se mueve estirando o encogiendo cada grano por dentro.
+// Las partes sin tono (s, f, sh, respiraciones) se dejan sin cambio de tono para que
+// no salgan zumbando. El vibrato y los cambios naturales de la voz se conservan.
 namespace mutante
 {
 class PitchFormantShifter
 {
 public:
-    static constexpr int fftOrder = 11;
-    static constexpr int N        = 1 << fftOrder;   // 2048
-    static constexpr int osamp    = 4;
-    static constexpr int hop      = N / osamp;       // 512
-    static constexpr int half     = N / 2;
-    static constexpr int fifoLatency = N - hop;      // posición de arranque del FIFO
-    static constexpr int latency  = N;               // latencia real: 2048 muestras (~43 ms a 48k)
+    static constexpr double minF0 = 75.0;    // voz más grave que se sigue
+    static constexpr double maxF0 = 900.0;   // voz más aguda que se sigue
+    static constexpr double robotHz = 130.0; // nota fija del modo robot (antes de mover el tono)
 
     void prepare (double sampleRate)
     {
         sr = sampleRate;
-        window.resize (N);
-        for (int i = 0; i < N; ++i)
-            window[(size_t) i] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) N);
+        tMax = sr / minF0;
+        tMin = sr / maxF0;
+        latency = (int) std::ceil (3.5 * tMax) + 4;
+        hOutMax = (double) latency - 1.5 * tMax - 6.0;
 
-        // El corte del lifter define qué tan "suave" es la envolvente (por debajo del período de la voz)
-        lifter = juce::jlimit (12, 120, (int) std::round (sr * 0.0012));
+        decim = sr > 60000.0 ? 4 : 2;
+        yinW   = (int) std::ceil (tMax / decim);
+        yinMin = juce::jmax (2, (int) std::floor (tMin / decim));
+        yinMax = yinW;
+        hopA = 64 * decim;
 
-        fftData.assign ((size_t) 2 * N, 0.0f);
-        cepData.assign ((size_t) 2 * N, 0.0f);
-        inFifo.assign (N, 0.0f);
-        outFifo.assign (N, 0.0f);
-        outAccum.assign ((size_t) 2 * N, 0.0f);
-        lastPhase.assign (half + 1, 0.0f);
-        sumPhase.assign (half + 1, 0.0f);
-        anaMag.assign (half + 1, 0.0f);
-        anaPhase.assign (half + 1, 0.0f);
-        srcBin.assign (half + 1, -1);
-        excit.assign (half + 1, 0.0f);
-        peaks.assign (half + 1, 0);
-        anaFreq.assign (half + 1, 0.0f);
-        env.assign (half + 1, 1.0f);
-        synMag.assign (half + 1, 0.0f);
-        synFreq.assign (half + 1, 0.0f);
-        rover = fifoLatency;
-        levelGain = 1.0f;
+        inBuf.assign (ringSize, 0.0f);
+        outBuf.assign (ringSize, 0.0f);
+        decBuf.assign (decRing, 0.0f);
+        yinD.assign ((size_t) yinMax + 2, 0.0f);
 
-        // Calibrar la escala de la FFT (JUCE puede usar distintos motores según la plataforma)
-        std::fill (fftData.begin(), fftData.end(), 0.0f);
-        fftData[0] = 1.0f;
-        fft.performRealOnlyForwardTransform (fftData.data());
-        fft.performRealOnlyInverseTransform (fftData.data());
-        const float roundTrip = std::abs (fftData[0]) > 1.0e-9f ? fftData[0] : 1.0f;
-        // Hann^2 solapado x4 suma 1.5
-        outScale = 1.0f / (roundTrip * 1.5f);
-        std::fill (fftData.begin(), fftData.end(), 0.0f);
+        n = 0;
+        decAcc = 0.0f; decCount = 0; decPos = 0;
+        curT = (float) (sr / 200.0); curVoiced = false;
+        hist[0] = hist[1] = hist[2] = curT;
+        markHead = markTail = 0;
+        lastMark = 0.0;
+        nextOut = 0.0;
+        identityMix = 1.0f;
+        identStep = (float) (1.0 / (0.02 * sr));
     }
+
+    int getLatency() const noexcept { return latency; }
 
     void setParameters (float pitchSemitones, float formantSemitones, bool robotMode)
     {
-        pitchRatio   = std::pow (2.0f, pitchSemitones / 12.0f);
-        formantRatio = std::pow (2.0f, formantSemitones / 12.0f);
+        pitchRatio   = std::pow (2.0, pitchSemitones / 12.0);
+        formantRatio = std::pow (2.0, formantSemitones / 12.0);
         robot = robotMode;
     }
 
     float processSample (float x)
     {
-        inFifo[(size_t) rover] = x;
-        const float y = outFifo[(size_t) (rover - fifoLatency)];
-        if (++rover >= N)
+        inBuf[(size_t) (n & ringMask)] = x;
+
+        // señal reducida para detectar el tono
+        decAcc += x;
+        if (++decCount == decim)
         {
-            rover = fifoLatency;
-            processFrame();
+            decBuf[(size_t) (decPos & decMask)] = decAcc / (float) decim;
+            ++decPos; decAcc = 0.0f; decCount = 0;
         }
-        return y;
+        if (n % hopA == 0 && decPos > (int64_t) (yinW + yinMax + 2))
+            analyse();
+
+        extendMarks();
+
+        while ((double) n >= nextOut + 1.5 * tMax + 4.0)
+            synthGrain();
+
+        const int64_t c = n - latency;
+        const size_t ci = (size_t) (c & ringMask);
+        const float wet = outBuf[ci];
+        outBuf[ci] = 0.0f;
+        const float dry = c >= 0 ? inBuf[ci] : 0.0f;
+
+        // sin cambios -> la señal pasa limpia (con la misma latencia)
+        const bool identity = ! robot && std::abs (pitchRatio - 1.0) < 1.0e-4 && std::abs (formantRatio - 1.0) < 1.0e-4;
+        identityMix = identity ? juce::jmin (1.0f, identityMix + identStep)
+                               : juce::jmax (0.0f, identityMix - identStep);
+
+        ++n;
+        return wet + identityMix * (dry - wet);
     }
 
 private:
-    static float wrapPi (float x)
+    static constexpr int ringSize = 1 << 16;
+    static constexpr int64_t ringMask = ringSize - 1;
+    static constexpr int decRing = 1 << 13;
+    static constexpr int64_t decMask = decRing - 1;
+    static constexpr int maxMarks = 2048;
+
+    struct Mark { double pos; float period; bool voiced; };
+
+    // ---- detección de tono (YIN) sobre la señal reducida ----
+    void analyse()
     {
-        x = std::fmod (x + juce::MathConstants<float>::pi, juce::MathConstants<float>::twoPi);
-        if (x < 0.0f) x += juce::MathConstants<float>::twoPi;
-        return x - juce::MathConstants<float>::pi;
-    }
-
-    void computeEnvelope()
-    {
-        // log-magnitud simétrica -> cepstrum -> lifter -> envolvente suave
-        std::fill (cepData.begin(), cepData.end(), 0.0f);
-        for (int k = 0; k <= half; ++k)
+        const int64_t start = decPos - (yinW + yinMax);
+        double energy = 0.0;
+        for (int j = 0; j < yinW + yinMax; ++j)
         {
-            const float lm = std::log (anaMag[(size_t) k] + 1.0e-9f);
-            cepData[(size_t) k] = lm;
-            if (k > 0 && k < half)
-                cepData[(size_t) (N - k)] = lm;
+            const float v = decBuf[(size_t) ((start + j) & decMask)];
+            energy += (double) v * v;
         }
-        fft.performRealOnlyForwardTransform (cepData.data());
+        const double rmsLevel = std::sqrt (energy / (yinW + yinMax));
 
-        // nos quedamos con la parte real (el cepstrum de una señal simétrica es real)
-        for (int n = 0; n < N; ++n)
+        bool voiced = false;
+        float period = (float) (sr / 200.0);
+
+        if (rmsLevel > 3.0e-4)
         {
-            const int q = n <= half ? n : N - n;
-            float w = 0.0f;
-            if (q < lifter)
-                w = 0.5f + 0.5f * std::cos (juce::MathConstants<float>::pi * (float) q / (float) lifter);
-            cepData[(size_t) n] = cepData[(size_t) (2 * n)] * w;  // se lee antes de sobrescribir (2n >= n)
-        }
-        for (int n = N; n < 2 * N; ++n)
-            cepData[(size_t) n] = 0.0f;
-
-        fft.performRealOnlyForwardTransform (cepData.data());
-        const float norm = 1.0f / (float) N;
-        for (int k = 0; k <= half; ++k)
-            env[(size_t) k] = std::exp (cepData[(size_t) (2 * k)] * norm);
-    }
-
-    float envelopeAt (float bin) const
-    {
-        if (bin <= 0.0f)          return env[0];
-        if (bin >= (float) half)  return env[(size_t) half];
-        const int i = (int) bin;
-        const float f = bin - (float) i;
-        return env[(size_t) i] + f * (env[(size_t) i + 1] - env[(size_t) i]);
-    }
-
-    void processFrame()
-    {
-        constexpr float twoPi = juce::MathConstants<float>::twoPi;
-        const float expct = twoPi * (float) hop / (float) N;
-
-        // --- análisis ---
-        for (int i = 0; i < N; ++i)
-        {
-            fftData[(size_t) i] = inFifo[(size_t) i] * window[(size_t) i];
-            fftData[(size_t) (N + i)] = 0.0f;
-        }
-        fft.performRealOnlyForwardTransform (fftData.data());
-
-        for (int k = 0; k <= half; ++k)
-        {
-            const float re = fftData[(size_t) (2 * k)];
-            const float im = fftData[(size_t) (2 * k + 1)];
-            const float mag = std::sqrt (re * re + im * im);
-            const float phase = std::atan2 (im, re);
-
-            float d = phase - lastPhase[(size_t) k];
-            lastPhase[(size_t) k] = phase;
-            d -= (float) k * expct;
-            d = wrapPi (d);
-            anaMag[(size_t) k]   = mag;
-            anaPhase[(size_t) k] = phase;
-            anaFreq[(size_t) k] = (float) k + d * (float) osamp / twoPi;
-        }
-
-        computeEnvelope();
-
-        // --- mover tono (la excitación) y formante (la envolvente) por separado ---
-        std::fill (synMag.begin(), synMag.end(), 0.0f);
-        std::fill (synFreq.begin(), synFreq.end(), 0.0f);
-        std::fill (srcBin.begin(), srcBin.end(), -1);
-
-        // excitación = espectro sin la envolvente
-        for (int k = 0; k <= half; ++k)
-            excit[(size_t) k] = anaMag[(size_t) k] / (env[(size_t) k] + 1.0e-9f);
-
-        // cada bin de salida "jala" del bin de entrada correspondiente (sin huecos al subir el tono)
-        for (int j = 0; j <= half; ++j)
-        {
-            const float src = (float) j / pitchRatio;
-            if (src > (float) half - 1.0f) break;
-            const int k0 = (int) src;
-            const float frac = src - (float) k0;
-            const int kn = frac < 0.5f ? k0 : k0 + 1;
-            synMag[(size_t) j]  = excit[(size_t) k0] + frac * (excit[(size_t) k0 + 1] - excit[(size_t) k0]);
-            synFreq[(size_t) j] = anaFreq[(size_t) kn] * pitchRatio;
-            srcBin[(size_t) j]  = kn;
-        }
-
-        for (int k = 0; k <= half; ++k)
-            synMag[(size_t) k] *= envelopeAt ((float) k / formantRatio);
-
-        // mantener el volumen parejo: misma energía que la entrada en cada frame
-        const bool identity = ! robot && std::abs (pitchRatio - 1.0f) < 1.0e-4f && std::abs (formantRatio - 1.0f) < 1.0e-4f;
-        float targetGain = 1.0f;
-        if (! identity)
-        {
-            double eIn = 0.0, eOut = 0.0;
-            for (int k = 0; k <= half; ++k)
+            yinD[0] = 1.0f;
+            double running = 0.0;
+            for (int tau = 1; tau <= yinMax; ++tau)
             {
-                eIn  += (double) anaMag[(size_t) k] * anaMag[(size_t) k];
-                eOut += (double) synMag[(size_t) k] * synMag[(size_t) k];
-            }
-            if (eOut > 1.0e-12 && eIn > 1.0e-12)
-                targetGain = juce::jlimit (0.25f, 4.0f, (float) std::sqrt (eIn / eOut));
-        }
-        levelGain += 0.5f * (targetGain - levelGain);
-        for (int k = 0; k <= half; ++k)
-            synMag[(size_t) k] *= levelGain;
-
-        // --- síntesis ---
-        const bool samePitch = std::abs (pitchRatio - 1.0f) < 1.0e-4f;
-
-        if (! robot && ! samePitch)
-        {
-            // phase locking: los picos acumulan fase y los bins vecinos los siguen,
-            // así cada armónico se mantiene compacto (menos sonido "aguado")
-            int numPeaks = 0;
-            for (int k = 0; k <= half; ++k)
-            {
-                const float m = synMag[(size_t) k];
-                if (m <= 0.0f || srcBin[(size_t) k] < 0) continue;
-                bool isPeak = true;
-                for (int j = k - 2; j <= k + 2 && isPeak; ++j)
-                    if (j != k && j >= 0 && j <= half && synMag[(size_t) j] > m)
-                        isPeak = false;
-                if (isPeak) peaks[(size_t) numPeaks++] = k;
+                double d = 0.0;
+                for (int j = 0; j < yinW; ++j)
+                {
+                    const float a = decBuf[(size_t) ((start + j) & decMask)];
+                    const float b = decBuf[(size_t) ((start + j + tau) & decMask)];
+                    d += (double) (a - b) * (a - b);
+                }
+                running += d;
+                yinD[(size_t) tau] = running > 0.0 ? (float) (d * tau / running) : 1.0f;
             }
 
-            for (int i = 0; i < numPeaks; ++i)
+            int best = -1;
+            for (int tau = yinMin; tau < yinMax; ++tau)
             {
-                const int k = peaks[(size_t) i];
-                float d = synFreq[(size_t) k] - (float) k;
-                d = twoPi * d / (float) osamp;
-                d += (float) k * expct;
-                sumPhase[(size_t) k] = wrapPi (sumPhase[(size_t) k] + d);
+                if (yinD[(size_t) tau] < 0.15f)
+                {
+                    while (tau + 1 < yinMax && yinD[(size_t) tau + 1] < yinD[(size_t) tau]) ++tau;
+                    best = tau;
+                    break;
+                }
+            }
+            if (best < 0)
+            {
+                best = yinMin;
+                for (int tau = yinMin; tau < yinMax; ++tau)
+                    if (yinD[(size_t) tau] < yinD[(size_t) best]) best = tau;
+                if (yinD[(size_t) best] > 0.3f) best = -1;
             }
 
-            int pi = 0;
-            for (int k = 0; k <= half; ++k)
+            if (best > 0)
             {
-                if (numPeaks == 0 || srcBin[(size_t) k] < 0) { sumPhase[(size_t) k] = 0.0f; continue; }
-                while (pi + 1 < numPeaks && std::abs (peaks[(size_t) pi + 1] - k) < std::abs (peaks[(size_t) pi] - k))
-                    ++pi;
-                const int pk = peaks[(size_t) pi];
-                if (pk == k) continue;
-                // con ventana Hann centrada, los bins vecinos a un pico alternan fase en pi
-                sumPhase[(size_t) k] = wrapPi (sumPhase[(size_t) pk]
-                                               + juce::MathConstants<float>::pi * (float) (k - pk));
+                double t = (double) best;
+                if (best > 1 && best < yinMax)
+                {
+                    const double a = yinD[(size_t) best - 1], b = yinD[(size_t) best], c = yinD[(size_t) best + 1];
+                    const double den = a - 2.0 * b + c;
+                    if (std::abs (den) > 1.0e-12) t += juce::jlimit (-0.5, 0.5, 0.5 * (a - c) / den);
+                }
+                period = (float) (t * decim);
+                voiced = true;
             }
         }
 
-        for (int k = 0; k <= half; ++k)
+        if (voiced)
         {
-            float phase;
-            if (robot)
-                phase = juce::MathConstants<float>::pi * (float) k;   // fase fija -> voz robótica monótona
-            else if (samePitch)
-                phase = sumPhase[(size_t) k] = anaPhase[(size_t) k];  // sin cambio de tono: transparente
-            else
-                phase = sumPhase[(size_t) k];
-
-            const float m = synMag[(size_t) k];
-            fftData[(size_t) (2 * k)]     = m * std::cos (phase);
-            fftData[(size_t) (2 * k + 1)] = m * std::sin (phase);
+            // mediana de 3 para quitar saltos de octava sueltos
+            hist[0] = hist[1]; hist[1] = hist[2]; hist[2] = period;
+            float a = hist[0], b = hist[1], c = hist[2];
+            float med = juce::jmax (juce::jmin (a, b), juce::jmin (juce::jmax (a, b), c));
+            curT = curVoiced ? med : period;
         }
-        fftData[1] = 0.0f;                      // DC sin parte imaginaria
-        fftData[(size_t) (2 * half + 1)] = 0.0f; // Nyquist igual
-        for (int k = half + 1; k < N; ++k)
+        else
         {
-            fftData[(size_t) (2 * k)]     =  fftData[(size_t) (2 * (N - k))];
-            fftData[(size_t) (2 * k + 1)] = -fftData[(size_t) (2 * (N - k) + 1)];
+            curT = (float) (sr / 200.0);
         }
-
-        fft.performRealOnlyInverseTransform (fftData.data());
-
-        for (int i = 0; i < N; ++i)
-            outAccum[(size_t) i] += window[(size_t) i] * fftData[(size_t) i] * outScale;
-
-        for (int i = 0; i < hop; ++i)
-            outFifo[(size_t) i] = outAccum[(size_t) i];
-
-        std::move (outAccum.begin() + hop, outAccum.begin() + hop + N, outAccum.begin());
-        std::fill (outAccum.begin() + N, outAccum.end(), 0.0f);
-        std::move (inFifo.begin() + hop, inFifo.end(), inFifo.begin());
+        curVoiced = voiced;
     }
 
-    juce::dsp::FFT fft { fftOrder };
-    double sr = 44100.0;
-    int lifter = 50;
-    int rover = fifoLatency;
-    float outScale = 1.0f;
-    float levelGain = 1.0f;
-    float pitchRatio = 1.0f, formantRatio = 1.0f;
+    // ---- marcas de análisis: una por ciclo ----
+    void extendMarks()
+    {
+        const double known = (double) n - tMax;
+        while (lastMark + curT <= known)
+        {
+            lastMark += curT;
+            marks[markTail % maxMarks] = { lastMark, curT, curVoiced };
+            ++markTail;
+            if (markTail - markHead >= maxMarks) ++markHead;
+        }
+    }
+
+    float readInput (double pos) const
+    {
+        const double fl = std::floor (pos);
+        const int64_t i = (int64_t) fl;
+        const float f = (float) (pos - fl);
+        const float y0 = inBuf[(size_t) ((i - 1) & ringMask)];
+        const float y1 = inBuf[(size_t) (i & ringMask)];
+        const float y2 = inBuf[(size_t) ((i + 1) & ringMask)];
+        const float y3 = inBuf[(size_t) ((i + 2) & ringMask)];
+        const float c1 = 0.5f * (y2 - y0);
+        const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        return ((c3 * f + c2) * f + c1) * f + y1;
+    }
+
+    // ---- síntesis: pega un grano en la próxima marca de salida ----
+    void synthGrain()
+    {
+        // descartar marcas viejas
+        while (markTail - markHead > 1 && marks[(markHead + 1) % maxMarks].pos <= nextOut)
+            ++markHead;
+
+        Mark m { nextOut, curT, false };
+        if (markTail > markHead)
+        {
+            m = marks[markHead % maxMarks];
+            if (markTail - markHead > 1)
+            {
+                const Mark& nx = marks[(markHead + 1) % maxMarks];
+                if (std::abs (nx.pos - nextOut) < std::abs (m.pos - nextOut)) m = nx;
+            }
+        }
+
+        const double T0 = juce::jlimit (tMin, tMax, (double) m.period);
+        double pOut = T0;
+        if (m.voiced)
+            pOut = robot ? sr / (robotHz * pitchRatio) : T0 / pitchRatio;
+
+        // al subir el tono el grano mide dos ciclos de salida (si no, se cancelan entre sí)
+        const double base = juce::jmin (T0, pOut);
+        const double hOut = juce::jmin (base / formantRatio, hOutMax);
+        const double hIn  = hOut * formantRatio;
+
+        // mismo volumen sin importar cuánto se solapan los granos
+        const double overlap = hOut / pOut;
+        const double gain = overlap >= 1.0 ? 1.0 / overlap : 1.0 / std::sqrt (overlap);
+
+        const int64_t i0 = (int64_t) std::ceil (nextOut - hOut);
+        const int64_t i1 = (int64_t) std::floor (nextOut + hOut);
+        const double invH = 1.0 / hOut;
+        const double ratioIn = hIn / hOut;
+        for (int64_t i = i0; i <= i1; ++i)
+        {
+            const double u = ((double) i - nextOut) * invH;
+            const double w = 0.5 + 0.5 * std::cos (juce::MathConstants<double>::pi * u);
+            const double src = m.pos + ((double) i - nextOut) * ratioIn;
+            outBuf[(size_t) (i & ringMask)] += (float) (w * gain) * readInput (src);
+        }
+
+        nextOut += juce::jmax (pOut, 8.0);
+    }
+
+    double sr = 44100.0, tMax = 588.0, tMin = 49.0, hOutMax = 1000.0;
+    int latency = 2048;
+    int decim = 2, yinW = 300, yinMin = 4, yinMax = 300, hopA = 128;
+    double pitchRatio = 1.0, formantRatio = 1.0;
     bool robot = false;
 
-    std::vector<float> window, fftData, cepData, inFifo, outFifo, outAccum;
-    std::vector<float> lastPhase, sumPhase, anaMag, anaPhase, anaFreq, env, synMag, synFreq, excit;
-    std::vector<int> srcBin, peaks;
+    std::vector<float> inBuf, outBuf, decBuf, yinD;
+    int64_t n = 0, decPos = 0;
+    float decAcc = 0.0f; int decCount = 0;
+    float curT = 220.0f; bool curVoiced = false;
+    float hist[3] {};
+    Mark marks[maxMarks] {};
+    int64_t markHead = 0, markTail = 0;
+    double lastMark = 0.0, nextOut = 0.0;
+    float identityMix = 1.0f, identStep = 0.001f;
 };
 
 // Delay simple para alinear la señal seca con la procesada

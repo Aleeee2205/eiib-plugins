@@ -51,8 +51,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout MutanteProcessor::createLayo
 void MutanteProcessor::prepareToPlay (double sampleRate, int)
 {
     for (auto& s : shifters)  s.prepare (sampleRate);
-    for (auto& d : dryDelays) d.prepare (mutante::PitchFormantShifter::latency);
-    setLatencySamples (mutante::PitchFormantShifter::latency);
+    const int latency = shifters[0].getLatency();
+    for (auto& d : dryDelays) d.prepare (latency);
+    setLatencySamples (latency);
 
     mixSmooth.reset (sampleRate, 0.05);
     outSmooth.reset (sampleRate, 0.05);

@@ -37,6 +37,32 @@ static double estimateFreq (const float* x, int start, int len, double sr)
     return crossings > 1 ? sr * (crossings - 1) / (last - first) : 0.0;
 }
 
+// frecuencia por autocorrelación (para sonidos con armónicos, como la voz)
+static double estimateFreqAC (const float* x, int start, int len, double sr)
+{
+    const int tmin = (int) (sr / 1000.0), tmax = (int) (sr / 60.0);
+    std::vector<double> r ((size_t) tmax + 2, 0.0);
+    for (int tau = tmin - 1; tau <= tmax + 1; ++tau)
+    {
+        double num = 0, e1 = 0, e2 = 0;
+        for (int i = start; i < start + len; ++i)
+        {
+            num += (double) x[i] * x[i + tau]; e1 += (double) x[i] * x[i]; e2 += (double) x[i + tau] * x[i + tau];
+        }
+        r[(size_t) tau] = num / (std::sqrt (e1 * e2) + 1e-12);
+    }
+    double gmax = 0;
+    for (int tau = tmin; tau <= tmax; ++tau) gmax = std::max (gmax, r[(size_t) tau]);
+    for (int tau = tmin; tau <= tmax; ++tau)
+        if (r[(size_t) tau] > 0.9 * gmax && r[(size_t) tau] >= r[(size_t) tau - 1] && r[(size_t) tau] >= r[(size_t) tau + 1])
+        {
+            const double a = r[(size_t) tau - 1], b = r[(size_t) tau], c = r[(size_t) tau + 1];
+            const double d = a - 2 * b + c;
+            return sr / (tau + (std::abs (d) > 1e-12 ? 0.5 * (a - c) / d : 0.0));
+        }
+    return 0.0;
+}
+
 static double rms (const float* x, int start, int len)
 {
     double s = 0; for (int i = start; i < start + len; ++i) s += (double) x[i] * x[i];
@@ -61,7 +87,7 @@ static void testMutante (double sr)
 {
     std::cout << "Mutante @ " << sr << " Hz" << std::endl;
     const int len = (int) (sr * 3);
-    const int lat = mutante::PitchFormantShifter::latency;
+    const int lat = [&] { mutante::PitchFormantShifter t; t.prepare (sr); return t.getLatency(); }();
 
     // 1) Transparencia: tono 0, formante 0 -> igual a la entrada retrasada
     {
@@ -82,19 +108,32 @@ static void testMutante (double sr)
         check (snr > 30.0, "transparente sin cambios, SNR = " + juce::String (snr, 1) + " dB");
     }
 
-    // 2) +12 st sobre 220 Hz -> 440 Hz; -7 st -> ~146.8 Hz
+    // 2) Tono sobre una nota de 220 Hz con armónicos (como una voz): +12 -> 440, -7 -> ~146.8, +5 -> ~293.7
     for (auto st : { 12.0f, -7.0f, 5.0f })
     {
         juce::AudioBuffer<float> out (1, len);
         mutante::PitchFormantShifter s; s.prepare (sr); s.setParameters (st, 0, false);
         for (int i = 0; i < len; ++i)
+        {
+            float v = 0.0f;
+            for (int k = 1; k <= 10; ++k)
+                v += (float) std::sin (2.0 * juce::MathConstants<double>::pi * 220.0 * k * i / sr) / (float) k;
+            out.setSample (0, i, s.processSample (0.25f * v));
+        }
+        const double f = estimateFreqAC (out.getReadPointer (0), (int) sr, 4096, sr);
+        const double expected = 220.0 * std::pow (2.0, st / 12.0);
+        check (std::abs (f - expected) / expected < 0.01,
+               juce::String (st, 0) + " st: " + juce::String (f, 1) + " Hz (esperado " + juce::String (expected, 1) + ")");
+    }
+
+    // 2b) Tono puro de 220 Hz subiendo +12 -> 440 Hz
+    {
+        juce::AudioBuffer<float> out (1, len);
+        mutante::PitchFormantShifter s; s.prepare (sr); s.setParameters (12.0f, 0, false);
+        for (int i = 0; i < len; ++i)
             out.setSample (0, i, s.processSample (0.4f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 220.0 * i / sr)));
         const double f = estimateFreq (out.getReadPointer (0), (int) sr, (int) sr, sr);
-        const double expected = 220.0 * std::pow (2.0, st / 12.0);
-        const double g = rms (out.getReadPointer (0), (int) sr, (int) sr) / (0.4 / std::sqrt (2.0));
-        check (std::abs (f - expected) / expected < 0.01,
-               juce::String (st, 0) + " st: " + juce::String (f, 1) + " Hz (esperado " + juce::String (expected, 1)
-               + "), nivel relativo " + juce::String (g, 2));
+        check (std::abs (f - 440.0) / 440.0 < 0.01, "tono puro +12 st: " + juce::String (f, 1) + " Hz (esperado 440.0)");
     }
 
     // 3) Formante: sierra de 150 Hz filtrada, mover formante +6 st debe subir el centroide
