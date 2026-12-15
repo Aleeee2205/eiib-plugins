@@ -65,3 +65,25 @@ jobs:
         with:
           name: Frenazo-Windows
           path: frenazo/out/Frenazo-Windows-Setup.exe
+
+  release:
+    needs: [ mac, windows ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: frenazo-v1.0.0
+          name: Frenazo v1.0.0
+          target_commitish: ${{ github.sha }}
+          make_latest: false
+          files: |
+            dist/Frenazo-Mac/Frenazo-Mac.pkg
+            dist/Frenazo-Windows/Frenazo-Windows-Setup.exe
