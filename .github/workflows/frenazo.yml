@@ -1,0 +1,67 @@
+name: Build Frenazo
+
+on:
+  push:
+    branches: [ frenazo ]
+    paths: [ 'frenazo/**', '.github/workflows/frenazo.yml' ]
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: frenazo
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configurar (universal arm64 + x86_64)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+      - name: Compilar
+        run: cmake --build build --config Release -j 4
+      - name: Firmar (ad-hoc) y armar el .pkg
+        run: |
+          set -e
+          ROOT=pkgroot/Library/Audio/Plug-Ins
+          mkdir -p "$ROOT/VST3" "$ROOT/Components" out
+          cp -R build/Frenazo_artefacts/Release/VST3/Frenazo.vst3 "$ROOT/VST3/"
+          cp -R build/Frenazo_artefacts/Release/AU/Frenazo.component "$ROOT/Components/"
+          codesign --force --deep --sign - "$ROOT/VST3/Frenazo.vst3"
+          codesign --force --deep --sign - "$ROOT/Components/Frenazo.component"
+          pkgbuild --analyze --root pkgroot components.plist
+          i=0
+          while /usr/libexec/PlistBuddy -c "Print :$i" components.plist >/dev/null 2>&1; do
+            plutil -replace "$i.BundleIsRelocatable" -bool NO components.plist
+            i=$((i+1))
+          done
+          pkgbuild --root pkgroot --component-plist components.plist \
+                   --identifier com.eiibmusic.frenazo --version 1.0.0 \
+                   --install-location / out/Frenazo-Mac.pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Frenazo-Mac
+          path: frenazo/out/Frenazo-Mac.pkg
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configurar
+        run: cmake -B build -A x64
+      - name: Compilar
+        run: cmake --build build --config Release -j 4
+      - name: Instalar Inno Setup si hace falta
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Armar el instalador .exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\frenazo.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Frenazo-Windows
+          path: frenazo/out/Frenazo-Windows-Setup.exe
